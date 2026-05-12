@@ -1,0 +1,40 @@
+#=============================================================================
+# quota_monitor.conf.template — Copy to quota_monitor.conf and fill in values
+# SENSITIVE values go here; do NOT commit quota_monitor.conf to git.
+#=============================================================================
+
+# ── File Paths ──────────────────────────────────────────────────────────────
+REPORT_DIR="/gpfs/data/YOUR_LAB/YOUR_USER/path/to/reports"
+TSV_FILE="${REPORT_DIR}/allweeks_tracking_quota.tsv"
+
+# ── Thresholds ──────────────────────────────────────────────────────────────
+WARNING_THRESHOLD=80
+ERROR_THRESHOLD=90
+
+# ── Report Retention ────────────────────────────────────────────────────────
+RETENTION_DAYS=30
+
+# ── Weekly Email Day (1=Monday … 7=Sunday) ─────────────────────────────────
+WEEKLY_EMAIL_DAY=1
+
+# ── Weekly TSV Tracking ─────────────────────────────────────────────────────
+TSV_TRACKING_ENABLED=true
+
+# ── Email Configuration ────────────────────────────────────────────────────
+EMAIL_ENABLED=true
+EMAIL_RECIPIENTS=(
+    "your-team@example.org"
+)
+
+# ── Lab List ────────────────────────────────────────────────────────────────
+labs=(
+    "lab1"
+    "lab2"
+)
+
+# ── Combined Lab Pairs (optional) ──────────────────────────────────────────
+# Format: "lab1:lab2:combined_total_TB:error_threshold_pct:display_label"
+# Leave empty to skip combined checks entirely.
+COMBINED_LAB_PAIRS=(
+    # "lab1:lab2:10:90:lab1+lab2_COMBINED"
+)
