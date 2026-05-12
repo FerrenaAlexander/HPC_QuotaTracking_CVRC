@@ -100,7 +100,7 @@ Parameter               | Description                                           
 REPORT_DIR              | Directory where daily reports and the TSV file are saved     | (must be set)
 TSV_FILE                | Path to the weekly tracking TSV                              | REPORT_DIR/allweeks_tracking_quota.tsv
 EMAIL_RECIPIENTS        | Array of email addresses to notify                           | (must be set)
-labs                    | Array of lab names to check (without the data_ prefix)       | (must be set)
+labs                    | Array of lab names to check; will append "data_" prefix to each     | (must be set)
 COMBINED_LAB_PAIRS      | Array of paired lab checks (see below)                       | empty (disabled)
 WARNING_THRESHOLD       | Percent usage that triggers a warning (no email)             | 80
 ERROR_THRESHOLD         | Percent usage that triggers an error (sends email)           | 90
