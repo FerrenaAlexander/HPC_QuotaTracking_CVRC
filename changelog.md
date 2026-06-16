@@ -1,3 +1,22 @@
+# 0.4
+2026_06_16 crontab no longer works on bigpurple. add scrontab support.
+email seems to not work consistently with scrontab;
+
+add LOGIN_NODE config option: when set, send_email() ssh's to the
+specified host (typically a login node with a working local MTA) to
+dispatch mail. Enables mail delivery from compute-node-only schedulers
+like scrontab.
+add RUN_LOG config option: structured cron.log with timestamped
+RUN START / MAIL SENT / MAIL FAIL / RUN END lines, plus any captured
+stderr from the script (mmlsquota, ssh, mailx) appended in place.
+Lab-quota warnings/errors are not written to cron.log; they remain
+in the daily report and emails.
+simplify mail dispatch to mailx only (removed mutt and plain mail
+fallbacks since mailx is what's available on bigpurple login nodes
+and supports attachments).
+remote ssh command runs under `bash --noprofile --norc` to suppress
+module autoload "Loading ..." noise from the login node's profile.
+
 # 0.3
 2026_05_12 add separate config file for options. 
 make the double lab combined check generalized.

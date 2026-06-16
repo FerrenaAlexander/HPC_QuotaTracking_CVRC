@@ -7,6 +7,11 @@
 REPORT_DIR="/gpfs/data/YOUR_LAB/YOUR_USER/path/to/reports"
 TSV_FILE="${REPORT_DIR}/allweeks_tracking_quota.tsv"
 
+# ── Run Log ────────────────────────────────────────────────────────────────
+# Path to a structured audit log appended on every run (RUN START, MAIL SENT/FAIL,
+# RUN END, plus stderr from mmlsquota/ssh/mailx). Defaults to ${REPORT_DIR}/cron.log.
+# RUN_LOG="${REPORT_DIR}/cron.log"
+
 # ── Thresholds ──────────────────────────────────────────────────────────────
 WARNING_THRESHOLD=80
 ERROR_THRESHOLD=90
@@ -21,6 +26,7 @@ WEEKLY_EMAIL_DAY=1
 TSV_TRACKING_ENABLED=true
 
 # ── Email Configuration ────────────────────────────────────────────────────
+# Mail is sent via mailx only (no mutt or plain mail fallback).
 EMAIL_ENABLED=true
 EMAIL_RECIPIENTS=(
     "your-team@example.org"
@@ -38,3 +44,10 @@ labs=(
 COMBINED_LAB_PAIRS=(
     # "lab1:lab2:10:90:lab1+lab2_COMBINED"
 )
+
+# ── Email Delivery Path ────────────────────────────────────────────────────
+# Optional: login node with a working local MTA (required for scrontab on compute nodes).
+# When set and the script runs on a different host, mail is dispatched via ssh to this node.
+# Requires passwordless SSH from compute nodes to this host.
+# Leave unset to always attempt local mail dispatch (fine for crontab on a login node).
+# LOGIN_NODE="bigpurple-ln1"

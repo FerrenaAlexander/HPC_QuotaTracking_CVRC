@@ -6,6 +6,20 @@
 # Sends an immediate alert email if any lab hits the error threshold.
 # Supports generalized combined-lab block-quota checks (optional).
 # Appends to a TSV tracking file every week on the configured day.
+#
+# Mail dispatch:
+#   - Uses `mailx` to send mail.
+#   - If LOGIN_NODE is set in the config and the script is running on a
+#     different host (e.g., a compute node under scrontab), mail is
+#     dispatched by ssh-ing to LOGIN_NODE.
+#   - Otherwise mail is sent directly with `mailx`.
+#
+# Run log (cron.log):
+#   - Path defaults to ${REPORT_DIR}/cron.log; override via RUN_LOG in config.
+#   - Each run appends a RUN START line, MAIL SENT/FAIL lines, a RUN END line,
+#     and any stderr output from the script (mmlsquota, ssh, mailx, etc.).
+#   - Lab-quota warnings/errors are NOT written to cron.log; they live in
+#     the daily report and the emails. cron.log is for actual script errors.
 #=============================================================================
 
 # ── Load Configuration ──────────────────────────────────────────────────────
@@ -28,19 +42,35 @@ WEEKLY_EMAIL_DAY=${WEEKLY_EMAIL_DAY:-1}
 TSV_TRACKING_ENABLED=${TSV_TRACKING_ENABLED:-true}
 EMAIL_ENABLED=${EMAIL_ENABLED:-true}
 BOX_W=${BOX_W:-72}
+LOGIN_NODE="${LOGIN_NODE:-}"   # empty = no ssh hop; send locally
 
 # Derive TSV path from REPORT_DIR if not explicitly set in config
 TSV_FILE="${TSV_FILE:-${REPORT_DIR}/allweeks_tracking_quota.tsv}"
+
+# Derive run-log path from REPORT_DIR if not explicitly set in config
+RUN_LOG="${RUN_LOG:-${REPORT_DIR}/cron.log}"
 
 # ── Ensure required binaries are on PATH ────────────────────────────────────
 export PATH="/usr/lpp/mmfs/bin:$PATH"
 
 # ── Setup ───────────────────────────────────────────────────────────────────
 mkdir -p "$REPORT_DIR"
+mkdir -p "$(dirname "$RUN_LOG")"
+
 TODAY=$(date +%Y-%m-%d)
 TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')
 DAY_OF_WEEK=$(date +%u)   # 1=Mon … 7=Sun
 REPORT_FILE="${REPORT_DIR}/quota_report_${TODAY}.txt"
+
+# ── Helper: append a timestamped structured line to cron.log ────────────────
+log_run() {
+    local msg="$1"
+    printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$msg" >> "$RUN_LOG"
+}
+
+# ── Log run start, then send all stderr to the same cron.log ───────────────
+log_run "RUN START  host=$(hostname)  script=${BASH_SOURCE[0]}"
+exec 2>> "$RUN_LOG"
 
 # Arrays to collect issues
 declare -a WARNINGS=()
@@ -117,23 +147,87 @@ join_emails() {
     echo "${EMAIL_RECIPIENTS[*]}"
 }
 
+# ── Helper: dispatch mail locally via mailx ─────────────────────────────────
+_dispatch_local_mail() {
+    local subject="$1"
+    local body="$2"
+    local attachment="$3"
+    local email_to="$4"
+
+    if ! command -v mailx &> /dev/null; then
+        echo "ERROR: mailx not found on $(hostname); cannot send email." >&2
+        return 127
+    fi
+
+    echo -e "$body" | mailx -s "$subject" -a "$attachment" "$email_to"
+    return $?
+}
+
+# ── Helper: dispatch mail via ssh to a remote host (e.g., a login node) ────
+_dispatch_remote_mail() {
+    local subject="$1"
+    local body="$2"
+    local attachment="$3"
+    local email_to="$4"
+    local remote="$5"
+
+    local q_subject q_attach q_to
+    q_subject=$(printf '%q' "$subject")
+    q_attach=$(printf '%q' "$attachment")
+    q_to=$(printf '%q' "$email_to")
+
+    # Run the remote command under `bash --noprofile --norc` so the login
+    # node's module autoloads (which print "Loading …" to stderr) don't
+    # leak into our cron.log.
+    local remote_cmd="bash --noprofile --norc -c '
+        if ! command -v mailx >/dev/null 2>&1; then
+            echo \"ERROR: mailx not found on remote host\" >&2
+            exit 127
+        fi
+        mailx -s ${q_subject} -a ${q_attach} ${q_to}
+    '"
+
+    echo -e "$body" | ssh -o BatchMode=yes \
+                          -o StrictHostKeyChecking=accept-new \
+                          -o ConnectTimeout=10 \
+                          "$remote" "$remote_cmd"
+    return $?
+}
+
 # ── Helper: send an email with optional attachment ──────────────────────────
 send_email() {
     local subject="$1"
     local body="$2"
     local attachment="$3"
+    local kind="${4:-generic}"   # "weekly" or "alert"
     local email_to
     email_to=$(join_emails)
 
-    if command -v mutt &> /dev/null; then
-        echo -e "$body" | mutt -s "$subject" -a "$attachment" -- "$email_to"
-    elif command -v mailx &> /dev/null; then
-        echo -e "$body" | mailx -s "$subject" -a "$attachment" "$email_to"
-    elif command -v mail &> /dev/null; then
-        echo -e "$body" | mail -s "$subject" "$email_to"
+    local current_host
+    current_host=$(hostname)
+    local rc
+
+    if [[ -z "$LOGIN_NODE" ]] \
+       || [[ "$current_host" == "$LOGIN_NODE" ]] \
+       || [[ "${current_host%%.*}" == "${LOGIN_NODE%%.*}" ]]; then
+        _dispatch_local_mail "$subject" "$body" "$attachment" "$email_to"
+        rc=$?
     else
-        echo "WARNING: No mail command found. Email not sent." >&2
+        _dispatch_remote_mail "$subject" "$body" "$attachment" "$email_to" "$LOGIN_NODE"
+        rc=$?
+        if [[ $rc -ne 0 ]]; then
+            echo "ERROR: ssh-based mail dispatch to ${LOGIN_NODE} failed (rc=${rc}); falling back to local dispatch on ${current_host}." >&2
+            _dispatch_local_mail "$subject" "$body" "$attachment" "$email_to"
+            rc=$?
+        fi
     fi
+
+    if [[ $rc -eq 0 ]]; then
+        log_run "MAIL SENT  kind=${kind}  to=${email_to}  subject=\"${subject}\""
+    else
+        log_run "MAIL FAIL  kind=${kind}  rc=${rc}  to=${email_to}  subject=\"${subject}\""
+    fi
+    return $rc
 }
 
 # ── Header ──────────────────────────────────────────────────────────────────
@@ -171,10 +265,7 @@ for labname in "${labs[@]}"; do
         continue
     fi
 
-    # Remove the pipe character so columns are cleanly space-separated
     cleaned=$(echo "$data_line" | tr '|' ' ')
-
-    # Read fields into an array
     read -ra fields <<< "$cleaned"
 
     block_used=${fields[2]}
@@ -185,7 +276,6 @@ for labname in "${labs[@]}"; do
     file_quota=${fields[8]}
     file_limit=${fields[9]}
 
-    # Store parsed values
     LAB_BLOCK_USED[$labname]=$block_used
     LAB_BLOCK_QUOTA[$labname]=$block_quota
     LAB_BLOCK_LIMIT[$labname]=$block_limit
@@ -217,9 +307,6 @@ done
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  COMBINED LAB CHECKS (block quota only) — generalized
-#  Each entry in COMBINED_LAB_PAIRS is formatted as:
-#    "lab1:lab2:total_tb:error_threshold_pct:label"
-#  This section is skipped entirely if COMBINED_LAB_PAIRS is empty or unset.
 # ══════════════════════════════════════════════════════════════════════════════
 if [[ ${#COMBINED_LAB_PAIRS[@]} -gt 0 ]]; then
 
@@ -232,28 +319,23 @@ if [[ ${#COMBINED_LAB_PAIRS[@]} -gt 0 ]]; then
 
     for pair_entry in "${COMBINED_LAB_PAIRS[@]}"; do
 
-        # Parse the colon-separated fields
         IFS=':' read -r clab1 clab2 ctotal cthreshold clabel <<< "$pair_entry"
 
-        # Apply defaults if fields are missing
         ctotal=${ctotal:-10}
         cthreshold=${cthreshold:-$ERROR_THRESHOLD}
         clabel=${clabel:-"${clab1}+${clab2}_COMBINED"}
 
-        # Get block usage for each lab (default 0 if not found)
         clab1_block=${LAB_BLOCK_USED[$clab1]:-0}
         clab2_block=${LAB_BLOCK_USED[$clab2]:-0}
         c_combined_used=$(( clab1_block + clab2_block ))
         c_combined_pct=$(calc_pct "$c_combined_used" "$ctotal")
 
-        # Store for TSV output
         COMBINED_LABELS+=("$clabel")
         COMBINED_BLOCK_USED_ARR+=("$c_combined_used")
         COMBINED_BLOCK_TOTAL_ARR+=("$ctotal")
         COMBINED_PCT_ARR+=("$c_combined_pct")
         COMBINED_THRESHOLD_ARR+=("$cthreshold")
 
-        # Report
         {
             echo ""
             echo "  ── ${clabel} ──"
@@ -270,7 +352,6 @@ if [[ ${#COMBINED_LAB_PAIRS[@]} -gt 0 ]]; then
             fi
         } >> "$REPORT_FILE"
 
-        # Add to ERRORS/WARNINGS arrays
         if [[ "$c_combined_pct" -ge "$cthreshold" ]]; then
             ERRORS+=("${clabel}|STORAGE|${c_combined_used}TB / ${ctotal}TB (${c_combined_pct}%)|combined_quota=${ctotal}TB|N/A")
         elif [[ "$c_combined_pct" -ge "$WARNING_THRESHOLD" ]]; then
@@ -343,18 +424,16 @@ fi
 find "$REPORT_DIR" -name "quota_report_*.txt" -mtime +${RETENTION_DAYS} -delete
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  TSV TRACKING FILE (appended every week on WEEKLY_EMAIL_DAY, if enabled)
+#  TSV TRACKING FILE
 # ══════════════════════════════════════════════════════════════════════════════
 if [[ "$TSV_TRACKING_ENABLED" == true && "$DAY_OF_WEEK" -eq "$WEEKLY_EMAIL_DAY" ]]; then
 
-    # Write header if the file doesn't exist yet
     if [[ ! -f "$TSV_FILE" ]]; then
         printf "Date\tLab\tBlock\tBlockQuota\tBlockPercentage\tBlockThreshold\tFiles\tFileQuota\tFilePercent\tFileThreshold\tThreshold\n" > "$TSV_FILE"
     fi
 
     THRESHOLD_DECIMAL=$(awk "BEGIN {printf \"%.2f\", ${ERROR_THRESHOLD}/100}")
 
-    # ── Individual lab rows ──────────────────────────────────────────────
     for labname in "${labs[@]}"; do
         bu=${LAB_BLOCK_USED[$labname]:-NA}
         bq=${LAB_BLOCK_QUOTA[$labname]:-NA}
@@ -363,24 +442,14 @@ if [[ "$TSV_TRACKING_ENABLED" == true && "$DAY_OF_WEEK" -eq "$WEEKLY_EMAIL_DAY" 
         fq=${LAB_FILE_QUOTA[$labname]:-NA}
         fp=${LAB_FILE_PCT[$labname]:-NA}
 
-        if [[ "$bp" != "NA" && "$bp" -ge "$ERROR_THRESHOLD" ]]; then
-            bt="Yes"
-        else
-            bt="No"
-        fi
-
-        if [[ "$fp" != "NA" && "$fp" -ge "$ERROR_THRESHOLD" ]]; then
-            ft="Yes"
-        else
-            ft="No"
-        fi
+        if [[ "$bp" != "NA" && "$bp" -ge "$ERROR_THRESHOLD" ]]; then bt="Yes"; else bt="No"; fi
+        if [[ "$fp" != "NA" && "$fp" -ge "$ERROR_THRESHOLD" ]]; then ft="Yes"; else ft="No"; fi
 
         printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
             "$TODAY" "$labname" "$bu" "$bq" "$bp" "$bt" "$fu" "$fq" "$fp" "$ft" "$THRESHOLD_DECIMAL" \
             >> "$TSV_FILE"
     done
 
-    # ── Combined lab rows (if any) ──────────────────────────────────────
     for idx in "${!COMBINED_LABELS[@]}"; do
         clabel=${COMBINED_LABELS[$idx]}
         cbu=${COMBINED_BLOCK_USED_ARR[$idx]}
@@ -389,12 +458,7 @@ if [[ "$TSV_TRACKING_ENABLED" == true && "$DAY_OF_WEEK" -eq "$WEEKLY_EMAIL_DAY" 
         cthr=${COMBINED_THRESHOLD_ARR[$idx]}
 
         cthr_decimal=$(awk "BEGIN {printf \"%.2f\", ${cthr}/100}")
-
-        if [[ "$cpct" -ge "$cthr" ]]; then
-            cbt="Yes"
-        else
-            cbt="No"
-        fi
+        if [[ "$cpct" -ge "$cthr" ]]; then cbt="Yes"; else cbt="No"; fi
 
         printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
             "$TODAY" "$clabel" "$cbu" "$cbtotal" "$cpct" "$cbt" "NA" "NA" "NA" "NA" "$cthr_decimal" \
@@ -408,7 +472,6 @@ fi
 # ══════════════════════════════════════════════════════════════════════════════
 if [[ "$EMAIL_ENABLED" == true ]]; then
 
-    # ── Build a reusable plain-text email body ──────────────────────────
     EMAIL_BODY="NYU Ultraviolet HPC Quota Report\n"
     EMAIL_BODY+="Date: ${TIMESTAMP}\n"
     EMAIL_BODY+="========================================\n\n"
@@ -443,43 +506,36 @@ if [[ "$EMAIL_ENABLED" == true ]]; then
     EMAIL_BODY+="Warnings           : ${#WARNINGS[@]}\n\n"
     EMAIL_BODY+="Full report attached: quota_report_${TODAY}.txt\n"
 
-    # ── (1) Weekly scheduled email ──────────────────────────────────────
     if [[ "$DAY_OF_WEEK" -eq "$WEEKLY_EMAIL_DAY" ]]; then
         WEEKLY_SUBJECT="[Weekly CVRC Bioinformatics HPC Quota Check] ${TODAY}"
-        send_email "$WEEKLY_SUBJECT" "$EMAIL_BODY" "$REPORT_FILE"
+        send_email "$WEEKLY_SUBJECT" "$EMAIL_BODY" "$REPORT_FILE" "weekly"
     fi
 
-    # ── (2) Error alert email (any day, only if errors exist) ───────────
     if [[ ${#ERRORS[@]} -gt 0 ]]; then
-        # Build a list of offending lab names for the subject line
         error_labs=""
         for entry in "${ERRORS[@]}"; do
             IFS='|' read -r lab _ _ _ _ <<< "$entry"
             error_labs+="${lab}, "
         done
-        error_labs=${error_labs%, }   # trim trailing comma
+        error_labs=${error_labs%, }
 
         ALERT_SUBJECT="[HPC Quota ALERT] Lab(s) near quota: ${error_labs} - ${TODAY}"
-
-        # Avoid sending two identical emails if today is also the weekly day
-        if [[ "$DAY_OF_WEEK" -ne "$WEEKLY_EMAIL_DAY" ]]; then
-            send_email "$ALERT_SUBJECT" "$EMAIL_BODY" "$REPORT_FILE"
-        else
-            # On the weekly day, send the alert as a second email so the
-            # urgent subject line is visible alongside the weekly summary
-            send_email "$ALERT_SUBJECT" "$EMAIL_BODY" "$REPORT_FILE"
-        fi
+        send_email "$ALERT_SUBJECT" "$EMAIL_BODY" "$REPORT_FILE" "alert"
     fi
 fi
 
 # ── Print to stdout too ────────────────────────────────────────────────────
 cat "$REPORT_FILE"
 
-# ── Exit code reflects severity ─────────────────────────────────────────────
+# ── Determine exit code based on lab quota severity ────────────────────────
 if [[ ${#ERRORS[@]} -gt 0 ]]; then
-    exit 2
+    EXIT_CODE=2
 elif [[ ${#WARNINGS[@]} -gt 0 ]]; then
-    exit 1
+    EXIT_CODE=1
 else
-    exit 0
+    EXIT_CODE=0
 fi
+
+log_run "RUN END    errors=${#ERRORS[@]}  warnings=${#WARNINGS[@]}  labs=${#labs[@]}  combined=${#COMBINED_LAB_PAIRS[@]}  exit=${EXIT_CODE}"
+
+exit $EXIT_CODE
