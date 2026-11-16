@@ -17,7 +17,7 @@ A bash script that checks GPFS storage quotas for multiple labs on NYULH's Ultra
 - The script exits with code 0 (all clear), 1 (warnings only), or 2 (errors present).
 - On the weekly email day, both the weekly summary and any error alerts are sent as separate emails so the alert subject line remains visible.
 - Writes a structured run log (`RUN_LOG`, default `${REPORT_DIR}/cron.log`) with `RUN START`, `MAIL SENT`/`MAIL FAIL`, `RUN END`, and captured stderr
-- Sends mail via `mailx`; when running on a compute node, can SSH to `LOGIN_NODE` to dispatch mail
+- Sends mail via `mailx`, with each address as its own argument. From a compute node, SSHes through `LOGIN_NODES` in order until a login node accepts the message
 - Quota warnings/errors stay in the daily report and emails, not the run log
 
 <br/>
@@ -61,15 +61,24 @@ Not strictly required if you invoke it with /bin/bash script.sh, but good practi
 
 On BigPurple, crontab on login nodes may no longer be available. Use scrontab instead, which submits the job to a compute node.
 
-1. Set `LOGIN_NODE` in `quota_monitor.conf` (e.g. `LOGIN_NODE="bigpurple-ln1"`). Compute nodes typically cannot send mail directly; the script SSHs to the login node to dispatch email via `mailx`.
-
-2. **Passwordless SSH is required.** Compute nodes must be able to reach the login node without a password prompt, for example:
+1. Set `LOGIN_NODES` in `quota_monitor.conf`. This is a bash array of one or more login-node hostnames. Compute nodes typically cannot send mail directly; the script SSHes to each entry in order and sends with `mailx` on the first host that accepts the message. One entry is valid. Example:
 
 ```
-ssh bigpurple-ln1
+LOGIN_NODES=(
+    "ultraviolet-ln1"
+    "ultraviolet-ln2"
+    "ultraviolet-ln3"
+    "ultraviolet-ln4"
+)
 ```
 
-If this prompts for a password when run from a compute node, remote mail dispatch will fail. Set up SSH keys or site-equivalent access before relying on scrontab.
+2. **Passwordless SSH is required.** Compute nodes must be able to reach each login node without a password prompt, for example:
+
+```
+ssh ultraviolet-ln1
+```
+
+If this prompts for a password when run from a compute node, remote mail dispatch to that host will fail and the script will try the next entry. Set up SSH keys or site-equivalent access before relying on scrontab.
 
 3. Edit your scrontab:
 
@@ -109,7 +118,7 @@ Add the following line to run the check daily at 8:00 AM. Stdout is discarded; t
 0 8 * * * /bin/bash /path/to/QuotaMonitor.sh > /dev/null
 ```
 
-`LOGIN_NODE` can be left unset when running directly on a login node.
+Leave `LOGIN_NODES` empty when running directly on a login node. The script then sends mail locally.
 
 Save and exit (`:wq` then return in vim).
 
@@ -156,9 +165,9 @@ RETENTION_DAYS          | Days to keep daily .txt report files                  
 WEEKLY_EMAIL_DAY        | Day of week to send summary email (1=Mon, 7=Sun, may vary by OS)             | 1 (Monday)
 TSV_TRACKING_ENABLED    | Whether to append to the TSV file weekly                     | true
 EMAIL_ENABLED           | Whether to send any emails at all                            | true
-LOGIN_NODE              | Login node hostname for SSH mail dispatch from compute nodes | unset (local mail)
+LOGIN_NODES             | Bash array of login-node hostnames for SSH mail dispatch. One entry or several are both valid. Tried in order until mailx accepts the message. | empty (local mail)
 
-Set `LOGIN_NODE` when running under scrontab on a compute node so mail is dispatched via SSH to a login node with a working MTA. Leave it unset when running under crontab directly on a login node. When `LOGIN_NODE` is set, passwordless SSH from compute nodes to that host is required.
+Set `LOGIN_NODES` when running under scrontab on a compute node so mail is dispatched via SSH to a login node with a working MTA. Each `EMAIL_RECIPIENTS` entry is passed to `mailx` as its own argument. Leave `LOGIN_NODES` empty when running under crontab directly on a login node. When `LOGIN_NODES` is set, passwordless SSH from compute nodes to each host is required. `LOGIN_NODE` is no longer read; a leftover setting is ignored and noted in the run log.
 
 
 ### Combined Lab Pairs
@@ -184,4 +193,4 @@ File                                      | Description
 ----------------------------------------- | -----------------------------------------------------------
 reports/quota_report_YYYY-MM-DD.txt       | Daily formatted report with per-lab quotas and summary
 reports/allweeks_tracking_quota.tsv       | Cumulative weekly tracking file (appended each Monday)
-cron.log                                  | Structured run log: timestamps, mail-send events, exit summary, and captured stderr (mmlsquota, ssh, mailx). Quota warnings/errors live in the daily report, not here.
+cron.log                                  | Structured run log: timestamps, mail-send events (`MAIL SENT` / `MAIL FAIL`, including `via=` for the login node used), exit summary, and captured stderr (mmlsquota, ssh, mailx). Quota warnings/errors live in the daily report, not here.

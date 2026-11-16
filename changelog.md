@@ -1,3 +1,14 @@
+# 0.5
+2026_11_16 s-nail on Ultraviolet login nodes rejects a comma-joined recipient
+argument, so weekly mail stopped after the 2026-09-28 send. Pass each
+EMAIL_RECIPIENTS entry to mailx as its own argument.
+Remove LOGIN_NODE. LOGIN_NODES is a bash array of one or more login-node
+hostnames; send_email() tries each in order until mailx accepts the message.
+An empty LOGIN_NODES array sends mail locally. A leftover LOGIN_NODE setting
+is ignored and recorded in the run log.
+Add QuotaMonitor.sh --mail-test to send one test message without collecting
+quotas or appending the weekly TSV.
+
 # 0.4
 2026_06_16 crontab no longer works on bigpurple. add scrontab support.
 email seems to not work consistently with scrontab;

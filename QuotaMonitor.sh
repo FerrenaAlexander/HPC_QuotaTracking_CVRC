@@ -8,11 +8,14 @@
 # Appends to a TSV tracking file every week on the configured day.
 #
 # Mail dispatch:
-#   - Uses `mailx` to send mail.
-#   - If LOGIN_NODE is set in the config and the script is running on a
-#     different host (e.g., a compute node under scrontab), mail is
-#     dispatched by ssh-ing to LOGIN_NODE.
-#   - Otherwise mail is sent directly with `mailx`.
+#   - Uses `mailx` to send mail. Each EMAIL_RECIPIENTS entry is its own
+#     argument. s-nail rejects a single comma-joined recipient string.
+#   - LOGIN_NODES is a bash array of one or more login-node hostnames.
+#     When the script is not already running on one of those hosts
+#     (for example under scrontab on a compute node), it SSHes to each
+#     entry in order until mailx accepts the message.
+#   - An empty LOGIN_NODES array sends mail locally.
+#   - LOGIN_NODE is ignored. A warning is written to the run log if it is set.
 #
 # Run log (cron.log):
 #   - Path defaults to ${REPORT_DIR}/cron.log; override via RUN_LOG in config.
@@ -42,7 +45,10 @@ WEEKLY_EMAIL_DAY=${WEEKLY_EMAIL_DAY:-1}
 TSV_TRACKING_ENABLED=${TSV_TRACKING_ENABLED:-true}
 EMAIL_ENABLED=${EMAIL_ENABLED:-true}
 BOX_W=${BOX_W:-72}
-LOGIN_NODE="${LOGIN_NODE:-}"   # empty = no ssh hop; send locally
+# One or more login hosts. Empty means send mail on this machine.
+if [[ -z ${LOGIN_NODES+x} ]]; then
+    declare -a LOGIN_NODES=()
+fi
 
 # Derive TSV path from REPORT_DIR if not explicitly set in config
 TSV_FILE="${TSV_FILE:-${REPORT_DIR}/allweeks_tracking_quota.tsv}"
@@ -71,6 +77,11 @@ log_run() {
 # ── Log run start, then send all stderr to the same cron.log ───────────────
 log_run "RUN START  host=$(hostname)  script=${BASH_SOURCE[0]}"
 exec 2>> "$RUN_LOG"
+
+if [[ -n "${LOGIN_NODE:-}" ]]; then
+    log_run "WARN       LOGIN_NODE is ignored (was \"${LOGIN_NODE}\"); set LOGIN_NODES instead"
+    echo "WARNING: LOGIN_NODE is ignored; set LOGIN_NODES instead." >&2
+fi
 
 # Arrays to collect issues
 declare -a WARNINGS=()
@@ -147,45 +158,66 @@ join_emails() {
     echo "${EMAIL_RECIPIENTS[*]}"
 }
 
+# ── Helper: build a mailx command with one argument per recipient ───────────
+# Arguments: subject, attachment, recipient...
+# Prints a shell command. The attachment is omitted when empty or missing.
+_mailx_command() {
+    local subject="$1"
+    local attachment="$2"
+    shift 2
+
+    local cmd="mailx -s $(printf '%q' "$subject")"
+    if [[ -n "$attachment" && -f "$attachment" ]]; then
+        cmd+=" -a $(printf '%q' "$attachment")"
+    fi
+    cmd+=" --"
+    local addr
+    for addr in "$@"; do
+        cmd+=" $(printf '%q' "$addr")"
+    done
+    printf '%s' "$cmd"
+}
+
 # ── Helper: dispatch mail locally via mailx ─────────────────────────────────
+# Arguments: subject, body, attachment, recipient...
 _dispatch_local_mail() {
     local subject="$1"
     local body="$2"
     local attachment="$3"
-    local email_to="$4"
+    shift 3
 
     if ! command -v mailx &> /dev/null; then
         echo "ERROR: mailx not found on $(hostname); cannot send email." >&2
         return 127
     fi
 
-    echo -e "$body" | mailx -s "$subject" -a "$attachment" "$email_to"
+    local mail_cmd
+    mail_cmd=$(_mailx_command "$subject" "$attachment" "$@")
+    echo -e "$body" | bash --noprofile --norc -c "$mail_cmd"
     return $?
 }
 
 # ── Helper: dispatch mail via ssh to a remote host (e.g., a login node) ────
+# Arguments: subject, body, attachment, remote, recipient...
 _dispatch_remote_mail() {
     local subject="$1"
     local body="$2"
     local attachment="$3"
-    local email_to="$4"
-    local remote="$5"
+    local remote="$4"
+    shift 4
 
-    local q_subject q_attach q_to
-    q_subject=$(printf '%q' "$subject")
-    q_attach=$(printf '%q' "$attachment")
-    q_to=$(printf '%q' "$email_to")
-
-    # Run the remote command under `bash --noprofile --norc` so the login
-    # node's module autoloads (which print "Loading …" to stderr) don't
-    # leak into our cron.log.
-    local remote_cmd="bash --noprofile --norc -c '
+    local mail_cmd script remote_cmd
+    mail_cmd=$(_mailx_command "$subject" "$attachment" "$@")
+    # Quote the whole script once so the remote shell sees separate mailx
+    # arguments. bash --noprofile --norc avoids login-node module noise.
+    script="
         if ! command -v mailx >/dev/null 2>&1; then
             echo \"ERROR: mailx not found on remote host\" >&2
             exit 127
         fi
-        mailx -s ${q_subject} -a ${q_attach} ${q_to}
-    '"
+        ${mail_cmd}
+    "
+    remote_cmd="bash --noprofile --norc -c $(printf '%q' "$script")"
 
     echo -e "$body" | ssh -o BatchMode=yes \
                           -o StrictHostKeyChecking=accept-new \
@@ -194,41 +226,81 @@ _dispatch_remote_mail() {
     return $?
 }
 
+# ── Helper: true when this host is one of LOGIN_NODES ──────────────────────
+_running_on_login_node() {
+    local current_short="${1%%.*}"
+    local node
+    for node in "${LOGIN_NODES[@]}"; do
+        if [[ "$current_short" == "${node%%.*}" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 # ── Helper: send an email with optional attachment ──────────────────────────
+# Arguments: subject, body, attachment, kind
+# Recipients come from EMAIL_RECIPIENTS. kind is "weekly", "alert", or "test".
 send_email() {
     local subject="$1"
     local body="$2"
     local attachment="$3"
-    local kind="${4:-generic}"   # "weekly" or "alert"
+    local kind="${4:-generic}"
     local email_to
     email_to=$(join_emails)
 
-    local current_host
-    current_host=$(hostname)
-    local rc
+    if [[ ${#EMAIL_RECIPIENTS[@]} -eq 0 ]]; then
+        echo "ERROR: EMAIL_RECIPIENTS is empty; mail not sent." >&2
+        log_run "MAIL FAIL  kind=${kind}  rc=64  via=  to=  subject=\"${subject}\""
+        return 64
+    fi
 
-    if [[ -z "$LOGIN_NODE" ]] \
-       || [[ "$current_host" == "$LOGIN_NODE" ]] \
-       || [[ "${current_host%%.*}" == "${LOGIN_NODE%%.*}" ]]; then
-        _dispatch_local_mail "$subject" "$body" "$attachment" "$email_to"
+    local current_host rc via
+    current_host=$(hostname)
+    rc=1
+    via=""
+
+    if [[ ${#LOGIN_NODES[@]} -eq 0 ]] || _running_on_login_node "$current_host"; then
+        _dispatch_local_mail "$subject" "$body" "$attachment" "${EMAIL_RECIPIENTS[@]}"
         rc=$?
+        via="local"
     else
-        _dispatch_remote_mail "$subject" "$body" "$attachment" "$email_to" "$LOGIN_NODE"
-        rc=$?
-        if [[ $rc -ne 0 ]]; then
-            echo "ERROR: ssh-based mail dispatch to ${LOGIN_NODE} failed (rc=${rc}); falling back to local dispatch on ${current_host}." >&2
-            _dispatch_local_mail "$subject" "$body" "$attachment" "$email_to"
+        local node
+        for node in "${LOGIN_NODES[@]}"; do
+            _dispatch_remote_mail "$subject" "$body" "$attachment" "$node" "${EMAIL_RECIPIENTS[@]}"
             rc=$?
+            if [[ $rc -eq 0 ]]; then
+                via="$node"
+                break
+            fi
+            echo "ERROR: ssh-based mail dispatch to ${node} failed (rc=${rc})." >&2
+            log_run "MAIL FAIL  kind=${kind}  rc=${rc}  via=${node}  to=${email_to}  subject=\"${subject}\""
+        done
+        if [[ -z "$via" ]]; then
+            echo "ERROR: all LOGIN_NODES failed; falling back to local dispatch on ${current_host}." >&2
+            _dispatch_local_mail "$subject" "$body" "$attachment" "${EMAIL_RECIPIENTS[@]}"
+            rc=$?
+            via="local"
         fi
     fi
 
     if [[ $rc -eq 0 ]]; then
-        log_run "MAIL SENT  kind=${kind}  to=${email_to}  subject=\"${subject}\""
+        log_run "MAIL SENT  kind=${kind}  via=${via}  to=${email_to}  subject=\"${subject}\""
     else
-        log_run "MAIL FAIL  kind=${kind}  rc=${rc}  to=${email_to}  subject=\"${subject}\""
+        log_run "MAIL FAIL  kind=${kind}  rc=${rc}  via=${via}  to=${email_to}  subject=\"${subject}\""
     fi
     return $rc
 }
+
+# ── Optional mail-path test (no quota collection, no TSV append) ────────────
+if [[ "${1:-}" == "--mail-test" ]]; then
+    send_email "[HPC Quota mail test] ${TODAY}" \
+        "HPC quota mail-path test.\nHost: $(hostname)\nDate: ${TIMESTAMP}\n" \
+        "" "test"
+    mail_test_rc=$?
+    log_run "RUN END    mail-test rc=${mail_test_rc}"
+    exit $mail_test_rc
+fi
 
 # ── Header ──────────────────────────────────────────────────────────────────
 {

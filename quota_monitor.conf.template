@@ -46,8 +46,16 @@ COMBINED_LAB_PAIRS=(
 )
 
 # ── Email Delivery Path ────────────────────────────────────────────────────
-# Optional: login node with a working local MTA (required for scrontab on compute nodes).
-# When set and the script runs on a different host, mail is dispatched via ssh to this node.
-# Requires passwordless SSH from compute nodes to this host.
-# Leave unset to always attempt local mail dispatch (fine for crontab on a login node).
-# LOGIN_NODE="bigpurple-ln1"
+# Optional: login nodes with a working local MTA (required for scrontab on compute nodes).
+# LOGIN_NODES is a bash array. One entry or several are both valid.
+# When the script runs on a different host, it SSHes to each entry in order and
+# sends mail from the first host whose mailx accepts the message.
+# Requires passwordless SSH from compute nodes to each host.
+# Leave the array empty to always attempt local mail dispatch (fine for crontab
+# on a login node). LOGIN_NODE is not read.
+# LOGIN_NODES=(
+#     "ultraviolet-ln1"
+#     "ultraviolet-ln2"
+#     "ultraviolet-ln3"
+#     "ultraviolet-ln4"
+# )
